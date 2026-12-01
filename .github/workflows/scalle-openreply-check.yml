@@ -1,0 +1,81 @@
+name: Validate Scalle OpenReply dependencies
+
+on:
+  push:
+    branches: [scalle-x/openreply-prep]
+    paths: [.github/workflows/scalle-openreply-check.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    env:
+      CI: 'true'
+      NEXT_TELEMETRY_DISABLED: '1'
+      DATABASE_URL: postgresql://postgres:ci-only@127.0.0.1:5432/openreply
+      TEST_DATABASE_URL: postgresql://postgres:ci-only@127.0.0.1:5432/openreply
+      REDIS_URL: redis://127.0.0.1:6379
+      NEXTAUTH_URL: http://127.0.0.1:3000
+      NEXTAUTH_SECRET: dummy-test-only-nextauth-secret
+      CRON_SECRET: dummy-test-only-cron-secret
+      ENCRYPTION_KEY: '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'
+      RESEND_API_KEY: re_test_only
+      EMAIL_FROM: OpenReply <login@example.com>
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: ci-only
+          POSTGRES_DB: openreply
+        options: --health-cmd pg_isready --health-interval 5s --health-timeout 3s --health-retries 10
+        ports: ['5432:5432']
+      redis:
+        image: redis:7-alpine
+        options: --health-cmd 'redis-cli ping' --health-interval 5s --health-timeout 3s --health-retries 10
+        ports: ['6379:6379']
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Regenerate and audit the dependency lock
+        run: |
+          node <<'NODE'
+          const fs = require('node:fs');
+          const p = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+          p.engines = {node: '24.x'};
+          Object.assign(p.dependencies, {next: '16.4.6', react: '19.2.9', 'react-dom': '19.2.9'});
+          p.devDependencies['eslint-config-next'] = '16.4.6';
+          fs.writeFileSync('package.json', JSON.stringify(p, null, 2) + '\n');
+          NODE
+          npm install --package-lock-only --ignore-scripts --no-audit --no-fund
+          npm audit --json > openreply-audit.json || true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: openreply-verified-lock
+          path: |
+            package-lock.json
+            openreply-audit.json
+          if-no-files-found: error
+          retention-days: 7
+      - run: npm ci --no-audit --no-fund
+      - run: npm run db:generate && npm run db:migrate
+      - run: npm run typecheck && npm run lint && npm test && npm run build
+      - name: Smoke test worker and web app
+        run: |
+          npm run worker > /tmp/openreply-worker.log 2>&1 &
+          worker=$!
+          npm start > /tmp/openreply-web.log 2>&1 &
+          web=$!
+          trap 'kill "$worker" "$web" 2>/dev/null || true' EXIT
+          for attempt in $(seq 1 45); do
+            if curl -fsS http://127.0.0.1:3000/api/health -o /tmp/openreply-health.json && node -e 'const h=require("/tmp/openreply-health.json"); if (h.status!=="ok" || h.checks?.worker?.healthy!==true) process.exit(1)'; then exit 0; fi
+            sleep 2
+          done
+          cat /tmp/openreply-worker.log /tmp/openreply-web.log
+          exit 1

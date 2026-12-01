@@ -50,23 +50,52 @@ jobs:
           p.engines = {node: '24.x'};
           Object.assign(p.dependencies, {next: '16.4.6', react: '19.2.9', 'react-dom': '19.2.9'});
           p.devDependencies['eslint-config-next'] = '16.4.6';
+          p.dependencies['@auth/prisma-adapter'] = '2.11.3';
+          p.dependencies['next-auth'] = '5.0.0-beta.32';
+          p.dependencies.zod = '4.6.6';
+          delete p.dependencies.nodemailer;
+          delete p.devDependencies['@types/nodemailer'];
+          const authPath = 'lib/auth.ts';
+          let auth = fs.readFileSync(authPath, 'utf8');
+          auth = auth.replace('import Nodemailer from "next-auth/providers/nodemailer";\n', '');
+          const option = auth.indexOf('// Setting EMAIL_SERVER');
+          const config = auth.indexOf('export const authConfig');
+          if (option < 0 || config <= option) throw new Error('Unexpected auth source');
+          auth = auth.slice(0, option) + 'export const EMAIL_PROVIDER_ID = "resend";\n\n' + auth.slice(config);
+          const providers = auth.indexOf('  providers: [');
+          const callbacks = auth.indexOf('  callbacks: {');
+          if (providers < 0 || callbacks <= providers) throw new Error('Unexpected providers');
+          auth = auth.slice(0, providers) + [
+            '  providers: [', '    Resend({',
+            '      apiKey: process.env.RESEND_API_KEY ?? "missing-resend-api-key",',
+            '      from: emailFrom,', '    }),', '  ],', ''
+          ].join('\n') + auth.slice(callbacks);
+          if (auth.includes('Nodemailer')) throw new Error('SMTP still present');
+          fs.writeFileSync(authPath, auth);
           fs.writeFileSync('package.json', JSON.stringify(p, null, 2) + '\n');
           NODE
           npm install --package-lock-only --ignore-scripts --no-audit --no-fund
+          npm audit fix --package-lock-only --ignore-scripts --no-fund --audit-level=critical || true
           npm audit --json > openreply-audit.json || true
-          sha256sum package-lock.json openreply-audit.json
+          npm audit --omit=dev --json > openreply-prod-audit.json || true
+          node -e 'const l=require("./package-lock.json"); if (Object.keys(l.packages).some(k=>k.endsWith("/nodemailer"))) process.exit(1)'
+          sha256sum package-lock.json openreply-audit.json openreply-prod-audit.json lib/auth.ts
           echo SCALLE_LOCK_BEGIN
           gzip -n -c package-lock.json | base64
           echo SCALLE_LOCK_END
           echo SCALLE_AUDIT_BEGIN
           gzip -n -c openreply-audit.json | base64
           echo SCALLE_AUDIT_END
+          echo SCALLE_PROD_BEGIN
+          gzip -n -c openreply-prod-audit.json | base64
+          echo SCALLE_PROD_END
       - uses: actions/upload-artifact@v4
         with:
           name: openreply-verified-lock
           path: |
             package-lock.json
             openreply-audit.json
+            openreply-prod-audit.json
           if-no-files-found: error
           retention-days: 7
       - run: npm ci --no-audit --no-fund
@@ -80,7 +109,7 @@ jobs:
           web=$!
           trap 'kill "$worker" "$web" 2>/dev/null || true' EXIT
           for attempt in $(seq 1 45); do
-            if curl -fsS http://127.0.0.1:3000/api/health -o /tmp/openreply-health.json && node -e 'const h=require("/tmp/openreply-health.json"); if (h.status!=="ok" || h.checks?.worker?.healthy!==true) process.exit(1)'; then exit 0; fi
+            if curl -fsS http://127.0.0.1:3000/api/health -o /tmp/openreply-health.json && node -e 'const h=require("/tmp/openreply-health.json"); if (h.status!=="ok" || h.checks?.worker?.healthy!==true) process.exit(1)' && curl -fsS http://127.0.0.1:3000/api/auth/providers -o /tmp/openreply-providers.json && node -e 'const p=require("/tmp/openreply-providers.json"); if (!p.resend || Object.keys(p).length!==1) process.exit(1)'; then exit 0; fi
             sleep 2
           done
           cat /tmp/openreply-worker.log /tmp/openreply-web.log
